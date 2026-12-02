@@ -149,6 +149,10 @@ def _get_parser():
         help=(
             "Binary mask of voxels to include in TE Dependent ANAlysis. "
             "Must be in the same space as `data`. "
+            "If the mask contains integer values greater than 1, "
+            "it is treated as an adaptive mask (e.g., from a previous run of tedana), "
+            "where each voxel's value is the number of echoes with good signal, "
+            "and '--masktype' is ignored. "
             "If an explicit mask is not provided, then Nilearn's compute_epi_mask "
             "function will be used to derive a mask from the first echo's data. "
             "Providing a mask is recommended."
@@ -323,9 +327,11 @@ def _get_parser():
         metavar="INT",
         type=int,
         help=(
-            "Maximum number of attempts for ICA. "
-            "If ICA fails to converge, the fixed seed will be updated and ICA will be run again. "
-            "If convergence is achieved before maxrestart attempts, ICA will finish early. "
+            "Maximum number of times to restart ICA after the first attempt. "
+            "ICA is restarted with a new random seed if it fails to converge or "
+            "if no BOLD components are found. "
+            "Set to 0 to run ICA only once. "
+            "This is only effective when ica_method is set to fastica. "
             "Must be an integer greater than or equal to 0."
         ),
         default=DEFAULT_N_MAX_RESTART,
@@ -496,7 +502,11 @@ def tedana_workflow(
         Output directory.
     mask : :obj:`str` or None, optional
         Binary mask of voxels to include in TE Dependent ANAlysis. Must be
-        spatially aligned with `data`. If an explicit mask is not provided,
+        spatially aligned with `data`.
+        If the mask contains integer values greater than 1, it is treated as an
+        adaptive mask (e.g., from a previous run of tedana), where each voxel's value
+        is the number of echoes with good signal, and ``masktype`` is ignored.
+        If an explicit mask is not provided,
         then Nilearn's compute_epi_mask function will be used to derive a mask
         from the first echo's data.
         Since most pipelines use better masking tools,
@@ -572,12 +582,11 @@ def tedana_workflow(
     maxit : :obj:`int`, optional
         Maximum number of iterations for ICA. Default is 500.
     maxrestart : :obj:`int`, optional
-        Maximum number of restarted decompositions to perform with different random seeds if ICA
-        fails to converge or if no accepted components are found.
-        If no accepted components are found, the fixed seed will be updated and ICA will be run
-        again.
-        If convergence is achieved before maxrestart attempts, ICA will finish early.
-        ICA will stop running if there is convergence prior to reaching this limit.
+        Maximum number of times to restart ICA after the first attempt.
+        ICA is restarted with a new random seed if it fails to converge or if no BOLD components
+        are found.
+        Set to 0 to run ICA only once.
+        This is only effective when 'ica_method' is set to 'fastica'.
         Default is 10.
     tedort : :obj:`bool`, optional
         Orthogonalize rejected components w.r.t. accepted ones prior to
@@ -716,7 +725,12 @@ def tedana_workflow(
         "\\citep{dupre2021te}."
     )
 
-    mask_img, t2s_limited = utils.load_mask(ref_img, mask=mask, t2smap=t2smap)
+    mask_img, t2s_limited, user_adaptive_mask = utils.load_mask(
+        ref_img,
+        mask=mask,
+        t2smap=t2smap,
+        n_echos=n_echos,
+    )
     if t2s_limited is not None:
         t2s_full = t2s_limited.copy()
 
@@ -793,6 +807,7 @@ def tedana_workflow(
         n_independent_echos=n_independent_echos,
         threshold=1,
         methods=masktype,
+        adaptive_mask=user_adaptive_mask,
     )
     LGR.debug(f"Retaining {mask_denoise.sum()}/{n_samp} samples for denoising")
     io_generator.save_file(masksum_denoise, "adaptive mask img")
@@ -908,8 +923,7 @@ def tedana_workflow(
                 maxrestart=(maxrestart - n_restarts),
                 n_threads=n_threads,
             )
-            metric_seed = seed
-            seed += 1
+            # The seed increases by one with every restart
             n_restarts = seed - fixed_seed
 
             # Estimate betas and compute selection metrics for mixing matrix
@@ -934,7 +948,7 @@ def tedana_workflow(
                 metrics=necessary_metrics,
                 external_regressors=external_regressors,
                 external_regressor_config=selector.tree["external_regressor_config"],
-                seed=metric_seed,
+                seed=seed,
             )
             LGR.info("Selecting components from ICA results")
             selector = selection.automatic_selection(
@@ -957,6 +971,8 @@ def tedana_workflow(
                     keep_restarting = False
                 else:
                     LGR.warning("No BOLD components found. Re-attempting ICA.")
+                    seed += 1
+                    n_restarts += 1
                     # If we're going to restart, temporarily allow force overwrite
                     io_generator.overwrite = True
                     # Create a re-initialized selector object if rerunning
